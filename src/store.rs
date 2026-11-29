@@ -16,6 +16,8 @@ pub struct Credentials {
     pub token: Option<String>,
     #[serde(default)]
     pub device_id: Option<String>,
+    #[serde(default)]
+    pub is_guest: Option<bool>,
 }
 
 impl Store {
@@ -45,12 +47,21 @@ impl Store {
     pub fn save_token(&self, token: &str) -> Result<()> {
         let mut c = self.load();
         c.token = Some(token.to_string());
+        c.is_guest = Some(false);
+        self.write_creds(&c)
+    }
+
+    pub fn save_guest_token(&self, token: &str) -> Result<()> {
+        let mut c = self.load();
+        c.token = Some(token.to_string());
+        c.is_guest = Some(true);
         self.write_creds(&c)
     }
 
     pub fn clear_token(&self) -> Result<()> {
         let mut c = self.load();
         c.token = None;
+        c.is_guest = None;
         self.write_creds(&c)
     }
 

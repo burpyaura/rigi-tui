@@ -14,6 +14,7 @@ pub struct Episode {
     pub number: Option<f64>,
     pub title: String,
     pub is_unlocked: Option<bool>,
+    pub free_upto: Option<f64>,
 }
 
 pub struct EpisodeDetail {
@@ -54,13 +55,33 @@ impl Series {
 }
 
 impl Episode {
+    /// Server entitlement pe based lock state.
+    /// Detail response `isUnlocked` authoritative hai; list mein sirf `freeUpto` hota hai
+    /// (app ka rule: episode number <= freeUpto → free, uske baad locked).
+    pub fn is_locked(&self) -> bool {
+        if let Some(u) = self.is_unlocked {
+            return !u;
+        }
+        match (self.number, self.free_upto) {
+            (Some(n), Some(f)) => n > f,
+            _ => false,
+        }
+    }
+
     pub fn from_value(v: &Value) -> Option<Self> {
-        get_str(v, EP_ID_KEYS)?;
-        let title = get_str(v, TITLE_KEYS).unwrap_or_else(|| "(untitled)".into());
+        get_str(v, EP_ID_KEYS)
+            .or_else(|| get_num(v, EP_NUM_KEYS).map(|n| n.to_string()))?;
+        let title = get_str(v, TITLE_KEYS)
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                get_num(v, EP_NUM_KEYS).map(|n| format!("Episode {}", n as i64))
+            })
+            .unwrap_or_else(|| "(untitled)".into());
         Some(Self {
             number: get_num(v, EP_NUM_KEYS),
             title,
             is_unlocked: get_bool(v, EP_UNLOCK_KEYS),
+            free_upto: get_num(v, &["freeUpto"]),
         })
     }
 }
@@ -87,7 +108,20 @@ impl RigiClient {
             true,
         )?;
         let arr = extract_array(&resp, &["episodes", "items", "results", "list", "data"]);
-        let list: Vec<Episode> = arr.iter().filter_map(Episode::from_value).collect();
+        let list: Vec<Episode> = arr
+            .iter()
+            .filter_map(|it| {
+                let ep_val = it.get("episode").unwrap_or(it);
+                let mut ep = Episode::from_value(ep_val)?;
+                if ep.free_upto.is_none() {
+                    ep.free_upto = it
+                        .get("series")
+                        .and_then(|s| get_num(s, &["freeUpto"]))
+                        .or_else(|| get_num(&resp, &["freeUpto"]));
+                }
+                Some(ep)
+            })
+            .collect();
         if list.is_empty() {
             return Err(anyhow!(
                 "Episodes khali/nahi samjhe — RIGI_TUI_DEBUG=1 se shape dekhein"
@@ -115,7 +149,8 @@ impl RigiClient {
                 Err(_) => cookie_plain = Some(c.clone()),
             }
         }
-        let video_url = get_str(&ep_val, VIDEO_URL_KEYS);
+        let video_url = get_str(&ep_val, VIDEO_URL_KEYS)
+            .or_else(|| ep_val.get("content").and_then(|c| get_str(c, VIDEO_URL_KEYS)));
         if cookie_plain.is_none() && video_url.is_none() {
             return Err(anyhow!(
                 "Episode data mein na cookie hai na video URL — entitlement check karein"
@@ -126,5 +161,51 @@ impl RigiClient {
             cookie_plain,
             video_url,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wrapper_episode_list() {
+        let json = r#"[
+            {"episode":{"id":"e1","episodeNumber":1,"title":""},"series":{"id":"s1","name":"S"}},
+            {"episode":{"id":"e2","episodeNumber":2,"title":"Xyz"},"series":{"id":"s1","name":"S"}}
+        ]"#;
+        let v: Value = serde_json::from_str(json).unwrap();
+        let arr = extract_array(&v, &["episodes", "items", "results", "list", "data"]);
+        let list: Vec<Episode> = arr
+            .iter()
+            .filter_map(|it| Episode::from_value(it.get("episode").unwrap_or(it)))
+            .collect();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].title, "Episode 1");
+        assert_eq!(list[1].title, "Xyz");
+        assert_eq!(list[1].number, Some(2.0));
+    }
+
+    #[test]
+    fn parses_nested_video_url_and_unlock() {
+        let json = r#"{"episode":{"id":"e1","episodeNumber":1,"title":"T","isUnlocked":true,
+            "content":{"videoUrl":"https://content.example.com/x.m3u8"}}}"#;
+        let v: Value = serde_json::from_str(json).unwrap();
+        let ep_val = v.get("episode").unwrap();
+        let url = get_str(ep_val, VIDEO_URL_KEYS)
+            .or_else(|| ep_val.get("content").and_then(|c| get_str(c, VIDEO_URL_KEYS)));
+        assert_eq!(url.as_deref(), Some("https://content.example.com/x.m3u8"));
+        let ep = Episode::from_value(ep_val).unwrap();
+        assert_eq!(ep.is_unlocked, Some(true));
+    }
+
+    #[test]
+    fn parses_series_with_name_key() {
+        let json = r#"[{"id":"s1","name":"Show Name","description":"..."}]"#;
+        let v: Value = serde_json::from_str(json).unwrap();
+        let arr = extract_array(&v, &["series", "items", "results", "list"]);
+        let s = Series::from_value(&arr[0]).unwrap();
+        assert_eq!(s.id, "s1");
+        assert_eq!(s.title, "Show Name");
     }
 }

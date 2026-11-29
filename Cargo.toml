@@ -1,6 +1,6 @@
 [package]
 name = "rigi-tui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Terminal client for Rigi TV streaming (entitlement-respecting)"
 

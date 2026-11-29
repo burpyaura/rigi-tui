@@ -5,6 +5,7 @@ use crate::store::Store;
 use std::sync::mpsc::Sender;
 
 pub enum Msg {
+    GuestDone(Result<(String, bool), String>),
     SendOtpDone(Result<Option<String>, String>),
     VerifyOtpDone(Result<String, String>),
     SeriesLoaded(Result<Vec<Series>, String>),
@@ -54,12 +55,15 @@ pub struct App {
 
     pub player: Option<PlayerHandle>,
     pub playing_title: String,
+    pub is_guest: bool,
+    pub has_session: bool,
 }
 
 impl App {
     pub fn new(client: RigiClient, store: Store, tx: Sender<Msg>) -> Self {
         let creds = store.load();
         let has_token = creds.token.is_some();
+        let is_guest = creds.is_guest.unwrap_or(false) && has_token;
         if let Some(t) = creds.token {
             client.set_token(t);
         }
@@ -67,7 +71,7 @@ impl App {
             client,
             store,
             tx,
-            screen: if has_token { Screen::Series } else { Screen::Phone },
+            screen: Screen::Series,
             dialing_code: "+91".into(),
             phone_input: String::new(),
             otp_input: String::new(),
@@ -90,13 +94,50 @@ impl App {
             current_series: None,
             player: None,
             playing_title: String::new(),
+            is_guest,
+            has_session: has_token,
         }
+    }
+
+    /// Silent guest login — the Android app does exactly this on first launch.
+    pub fn guest_login(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status = "Guest session ban raha hai…".into();
+        self.error = None;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = client
+                .guest_login()
+                .map(|g| (g.token, g.is_guest))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::GuestDone(r));
+        });
     }
 
     pub fn handle_msg(&mut self, msg: Msg) {
         self.busy = false;
         self.status.clear();
         match msg {
+            Msg::GuestDone(Ok((token, is_guest))) => {
+                self.client.set_token(token.clone());
+                if is_guest {
+                    let _ = self.store.save_guest_token(&token);
+                } else {
+                    let _ = self.store.save_token(&token);
+                }
+                self.is_guest = is_guest;
+                self.has_session = true;
+                self.screen = Screen::Series;
+                self.notice = Some("Guest mode — free content".into());
+            }
+            Msg::GuestDone(Err(e)) => {
+                self.error = Some(format!("Guest login fail: {}", e));
+                self.screen = Screen::Phone;
+            }
             Msg::SendOtpDone(Ok(hash)) => {
                 self.otp_hash = hash.unwrap_or_default();
                 self.screen = Screen::Otp;
@@ -109,6 +150,8 @@ impl App {
                 if let Err(e) = self.store.save_token(&token) {
                     self.error = Some(format!("Token save fail: {}", e));
                 }
+                self.is_guest = false;
+                self.has_session = true;
                 self.series.clear();
                 self.series_auto_loaded = false;
                 self.series_exhausted = false;
@@ -187,7 +230,7 @@ impl App {
     }
 
     fn launch_player(&mut self, detail: EpisodeDetail) -> anyhow::Result<()> {
-        if detail.episode.is_unlocked == Some(false) {
+        if detail.episode.is_locked() {
             self.error = Some(
                 "Ye episode locked hai — aapke account ke liye server ne access nahi diya".into(),
             );
@@ -229,6 +272,10 @@ impl App {
 
     pub fn tick(&mut self) {
         self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        if self.screen == Screen::Series && !self.has_session && !self.busy {
+            self.guest_login();
+            return;
+        }
         if self.screen == Screen::Series
             && self.series.is_empty()
             && !self.busy
@@ -315,19 +362,26 @@ impl App {
         self.series_exhausted = false;
         self.episodes_exhausted = false;
         self.error = None;
-        self.screen = Screen::Phone;
-        self.notice = Some("Logout ho gaya".into());
+        self.is_guest = true;
+        self.has_session = false;
+        self.screen = Screen::Series;
+        self.notice = Some("Logout — guest session ban rahi hai".into());
     }
 
+    /// Token expire: try silent guest re-login first (like the app), else fall back to phone login.
     fn session_expired(&mut self) {
         let _ = self.store.clear_token();
         self.client.clear_token();
         self.series.clear();
         self.episodes.clear();
+        self.series_auto_loaded = false;
         self.player = None;
         self.playing_title.clear();
-        self.screen = Screen::Phone;
-        self.error = Some("Session expire ho gayi — dobara login karein".into());
+        self.is_guest = true;
+        self.has_session = false;
+        self.screen = Screen::Series;
+        self.notice = Some("Session expire — guest session bana rahe hain…".into());
+        self.guest_login();
     }
 }
 

@@ -18,6 +18,9 @@ fn main() -> anyhow::Result<()> {
     let mut app = App::new(client, store, tx);
 
     let mut terminal = ratatui::init();
+    if !app.has_session {
+        app.guest_login();
+    }
     let result = run_loop(&mut terminal, &mut app, &rx);
     if let Some(p) = app.player.as_mut() {
         p.stop();
@@ -74,6 +77,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 }
             }
             Tab => app.otp_field_code = !app.otp_field_code,
+            Esc => {
+                if app.has_session {
+                    app.screen = app::Screen::Series;
+                }
+            }
             Enter => {
                 if app.busy {
                     return false;
@@ -191,6 +199,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 app.load_series(page);
             }
             Char('l') | Char('L') => app.logout(),
+            Char('p') | Char('P') => {
+                app.screen = app::Screen::Phone;
+                app.error = None;
+            }
             Char('q') | Char('Q') => return true,
             Enter => {
                 if let Some(s) = app.series.get(app.series_sel).cloned() {

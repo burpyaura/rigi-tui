@@ -81,7 +81,7 @@ fn footer(app: &App) -> Line<'static> {
         spans = match app.screen {
             Screen::Phone => vec![Span::raw(" Tab: field switch · Enter: OTP bhejo · Ctrl+C: quit")],
             Screen::Otp => vec![Span::raw(" Enter: verify · r: resend · Esc: back")],
-            Screen::Series => vec![Span::raw(" ↑↓: move · Enter: episodes · n/b: page · l: logout · q: quit")],
+            Screen::Series => vec![Span::raw(" ↑↓: move · Enter: episodes · n/b: page · p: phone login · l: guest · q: quit")],
             Screen::Episodes => vec![Span::raw(" ↑↓: move · Enter: play · r: reload · Esc: back")],
             Screen::Playing => vec![Span::raw(" mpv chal raha hai — q: wapas")],
         };
@@ -167,8 +167,10 @@ fn draw_series(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let title = if app.busy {
         format!("Series {} {}", spinner(app.spinner_frame), app.status)
+    } else if app.is_guest {
+        format!("Series (Guest) — page {}", app.series_page + 1)
     } else {
-        format!("Series — page {} (n/b: page)", app.series_page + 1)
+        format!("Series — page {}", app.series_page + 1)
     };
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
@@ -191,10 +193,10 @@ fn draw_episodes(f: &mut Frame, app: &mut App, area: Rect) {
                 .number
                 .map(|n| format!("EP{} ", n as i64))
                 .unwrap_or_default();
-            let (badge, style) = match e.is_unlocked {
-                Some(true) => ("▶ ", Style::default().fg(Color::Green)),
-                Some(false) => ("🔒 ", Style::default().fg(Color::Yellow)),
-                None => ("· ", Style::default().fg(Color::DarkGray)),
+            let (badge, style) = if e.is_locked() {
+                ("🔒 ", Style::default().fg(Color::Yellow))
+            } else {
+                ("▶ ", Style::default().fg(Color::Green))
             };
             ListItem::new(Line::from(vec![
                 Span::styled(num, Style::default().fg(Color::Cyan)),

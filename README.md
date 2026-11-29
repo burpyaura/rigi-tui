@@ -1,7 +1,19 @@
 # rigi-tui
 
 Rigi TV (com.litvibes / Rigi TV Android app) ke streaming ke liye terminal client.
-Reverse-engineered protocol par based — sirf streaming: OTP login → series browse → episodes → mpv playback.
+Reverse-engineered protocol par based — sirf streaming: guest/OTP login → series browse → episodes → mpv playback.
+
+## Login: pehle se guest
+
+App start karte hi **silent guest login** ho jaata hai — koi phone number ya OTP nahi chahiye
+(official app bhi pehli baar aise hi karta hai). Guest session se server jo free content
+detarta hai wahi milega.
+
+- Guest mode: series browse + server ke free episodes play
+- Apne registered account ke liye (optional): Series screen par `p` dabao → phone + OTP login
+  (login ke baad account entitlements apply hoti hain)
+- Guest pe wapas: `l`
+- Session expire (401) par app khud dobara guest login kar leti hai
 
 ## Termux (Android)
 
@@ -52,19 +64,23 @@ Requirement: Rust (2021 edition) aur `mpv` PATH mein hona chahiye playback ke li
 |---|---|
 | Login | digits daalo, `Tab` = dialing code ↔ number, `Enter` = OTP bhejo |
 | OTP | 6 digit daalo, `Enter` = verify, `r` = resend, `Esc` = back |
-| Series | `↑↓/j/k` move, `Enter` = episodes, `n`/`b` = next/prev page, `r` = reload, `l` = logout, `q` = quit |
+| Series | `↑↓/j/k` move, `Enter` = episodes, `n`/`b` = next/prev page, `r` = reload, `p` = phone login, `l` = guest mode, `q` = quit |
 | Episodes | `↑↓/j/k` move, `Enter` = play, `r` reload, `n` next page, `Esc` = back |
 | Playing | mpv external window mein chalta hai; `q` TUI mein wapas |
 
 ## Streaming protocol (APK se reverse-engineered)
 
 - Base: `https://backboard.rigi.club/api/v1`, headers: `x-platform: ANDROID` + app/device headers
+- `GET /user/guest` — silent guest login (device headers ke saath) → `jwtToken`
 - `POST /auth/sendOtp` — body `{phone, dialingCode, resend, timestamp, hmac}`;
   `hmac = HMAC-SHA256(canonical JSON, embedded key)` (key order matters)
 - `POST /auth/verifyOtp` → `{jwtToken}` → `Authorization: Bearer <token>`
 - `GET /series/all`, `GET /series/episodes`, `GET /series/episode`
+- Episode list ka wrapper `{episode: {...}, series: {...}}` hota hai; `series.freeUpto` se
+  free/locked episode decide hota hai (detail ka `isUnlocked` authoritative hai)
 - Episode response ka `cookie` field AES-256-CBC (`IV:CIPHERTEXT` hex) encrypted hai —
   decrypt karke mpv ko `Cookie:` HTTP header ke through pass hota hai
+- Video URL nested hota hai: `episode.content.videoUrl`
 
 ## Security
 
