@@ -1,6 +1,7 @@
-use crate::api::series::{Episode, EpisodeDetail, Series};
+use crate::api::series::{Episode, EpisodeDetail, Series, SeriesPage};
 use crate::api::RigiClient;
-use crate::player::PlayerHandle;
+use crate::player::{Backend, PlayerHandle};
+use crate::proxy::ProxyHandle;
 use crate::store::Store;
 use std::sync::mpsc::Sender;
 
@@ -8,9 +9,18 @@ pub enum Msg {
     GuestDone(Result<(String, bool), String>),
     SendOtpDone(Result<Option<String>, String>),
     VerifyOtpDone(Result<String, String>),
-    SeriesLoaded(Result<Vec<Series>, String>),
-    EpisodesLoaded { series_id: String, result: Result<Vec<Episode>, String> },
-    EpisodeLoaded { series_id: String, result: Result<EpisodeDetail, String> },
+    SeriesLoaded {
+        page: u32,
+        result: Result<SeriesPage, String>,
+    },
+    EpisodesLoaded {
+        series_id: String,
+        result: Result<Vec<Episode>, String>,
+    },
+    EpisodeLoaded {
+        series_id: String,
+        result: Result<EpisodeDetail, String>,
+    },
     MpvExited,
 }
 
@@ -46,8 +56,15 @@ pub struct App {
     pub series_sel: usize,
     pub series_auto_loaded: bool,
     pub series_exhausted: bool,
+    /// Page `i` ko load karne ke liye use hua cursor. Page 0 ka cursor `None`
+    /// hai (pehla page). Server page-number ignore karta hai — pagination
+    /// cursor se hoti hai.
+    pub series_cursors: Vec<Option<String>>,
 
     pub episodes: Vec<Episode>,
+    /// Saare episodes (server ek hi call mein bhejta hai) — client-side
+    /// slicing ke liye rakhte hain.
+    pub episodes_all: Vec<Episode>,
     pub episodes_page: u32,
     pub ep_sel: usize,
     pub episodes_exhausted: bool,
@@ -57,6 +74,15 @@ pub struct App {
     pub playing_title: String,
     pub is_guest: bool,
     pub has_session: bool,
+    pub backend: Backend,
+    /// Pichhla khula episode — backend switch par dobara play karne ke liye.
+    pub last_detail: Option<EpisodeDetail>,
+    /// Cookie-injecting local proxy (external players ke liye). App ke saath
+    /// zinda rehta hai taaki Termux khula rahe to video bhi chale.
+    pub proxy: Option<ProxyHandle>,
+    /// Proxy jis cookie ke saath chal raha hai — naya cookie aaye to proxy
+    /// restart karna padta hai.
+    pub proxy_cookie: Option<String>,
 }
 
 impl App {
@@ -64,6 +90,7 @@ impl App {
         let creds = store.load();
         let has_token = creds.token.is_some();
         let is_guest = creds.is_guest.unwrap_or(false) && has_token;
+        let backend = crate::player::default_backend();
         if let Some(t) = creds.token {
             client.set_token(t);
         }
@@ -87,7 +114,9 @@ impl App {
             series_sel: 0,
             series_auto_loaded: false,
             series_exhausted: false,
+            series_cursors: vec![None],
             episodes: Vec::new(),
+            episodes_all: Vec::new(),
             episodes_page: 0,
             ep_sel: 0,
             episodes_exhausted: false,
@@ -96,6 +125,10 @@ impl App {
             playing_title: String::new(),
             is_guest,
             has_session: has_token,
+            backend,
+            last_detail: None,
+            proxy: None,
+            proxy_cookie: None,
         }
     }
 
@@ -152,26 +185,35 @@ impl App {
                 }
                 self.is_guest = false;
                 self.has_session = true;
-                self.series.clear();
-                self.series_auto_loaded = false;
-                self.series_exhausted = false;
-                self.episodes_exhausted = false;
+                self.reset_browse_state();
                 self.screen = Screen::Series;
                 self.notice = Some("Login ho gaya".into());
             }
             Msg::VerifyOtpDone(Err(e)) => self.error = Some(format!("verifyOtp fail: {}", e)),
-            Msg::SeriesLoaded(Ok(list)) => {
-                self.series_exhausted = list.len() < SERIES_PAGE_SIZE;
-                self.series = list;
-                self.series_sel = self.series_sel.min(self.series.len().saturating_sub(1));
-            }
-            Msg::SeriesLoaded(Err(e)) => {
-                if is_auth_expired(&e) {
-                    self.session_expired();
-                } else {
-                    self.error = Some(format!("series load fail: {}", e));
+            Msg::SeriesLoaded { page, result } => match result {
+                Ok(p) => {
+                    // Cursor mila to agli page ka cursor store karo.
+                    match p.cursor {
+                        Some(c) => {
+                            self.series_cursors.truncate(page as usize + 1);
+                            self.series_cursors.push(Some(c));
+                            self.series_exhausted = false;
+                        }
+                        None => {
+                            self.series_exhausted = true;
+                        }
+                    }
+                    self.series = p.list;
+                    self.series_sel = self.series_sel.min(self.series.len().saturating_sub(1));
                 }
-            }
+                Err(e) => {
+                    if is_auth_expired(&e) {
+                        self.session_expired();
+                    } else {
+                        self.error = Some(format!("series load fail: {}", e));
+                    }
+                }
+            },
             Msg::EpisodesLoaded { series_id, result } => {
                 let matches_current = self
                     .current_series
@@ -183,9 +225,10 @@ impl App {
                 }
                 match result {
                     Ok(list) => {
-                        self.episodes_exhausted = list.len() < EPISODES_PAGE_SIZE;
-                        self.episodes = list;
-                        self.ep_sel = 0;
+                        // Server saare episodes ek hi call mein bhejta hai —
+                        // hum client-side slice karte hain.
+                        self.episodes_all = list;
+                        self.apply_episode_slice();
                         self.screen = Screen::Episodes;
                     }
                     Err(e) => {
@@ -247,10 +290,10 @@ impl App {
                 return Ok(());
             }
         };
-        let cookie = detail.cookie_plain.clone().filter(|c| !c.is_empty());
-        let mpv = crate::player::find_mpv().ok_or_else(|| {
-            anyhow::anyhow!("mpv nahi mila PATH mein — install karein: sudo apt install mpv")
-        })?;
+        let cookie = detail
+            .cookie_plain
+            .clone()
+            .filter(|c| !c.is_empty() && !c.starts_with("http"));
         let title = format!(
             "{} — EP{}",
             self.current_series
@@ -263,11 +306,69 @@ impl App {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "?".into())
         );
-        let handle = PlayerHandle::spawn(&mpv, &uri, cookie.as_deref(), &title)?;
+        let backend = self.backend;
+
+        // External players (phone ka player / mpv-android) custom HTTP headers
+        // nahi bhejte — unke liye cookie local proxy ke through jaata hai.
+        // mpv backends header khud set kar sakte hain.
+        let target = if matches!(backend, Backend::System | Backend::MpvAndroid) {
+            self.proxy_url(&uri, cookie.as_deref())?
+        } else {
+            uri
+        };
+
+        let handle = PlayerHandle::spawn(backend, &target, cookie.as_deref(), &title)?;
         self.playing_title = title;
         self.player = Some(handle);
+        self.last_detail = Some(detail);
         self.screen = Screen::Playing;
         Ok(())
+    }
+
+    /// External player ke liye proxy URL banata hai (cookie inject karne ke liye).
+    ///
+    /// Proxy App ke saath zinda rehta hai — isliye Termux app band karne par
+    /// bhi chal raha video nahi rukega (jab tak Termux open hai).
+    fn proxy_url(&mut self, uri: &str, cookie: Option<&str>) -> anyhow::Result<String> {
+        let no_proxy = std::env::var("RIGI_TUI_NO_PROXY").is_ok();
+        let Some(c) = cookie.filter(|c| !c.is_empty()) else {
+            return Ok(uri.to_string());
+        };
+        if no_proxy {
+            return Ok(uri.to_string());
+        }
+        // Same cookie hai to proxy reuse karo (naya port = naya player URL).
+        if self.proxy_cookie.as_deref() != Some(c) {
+            self.proxy = None;
+            let p = ProxyHandle::start(Some(c.to_string()))?;
+            self.proxy = Some(p);
+            self.proxy_cookie = Some(c.to_string());
+        }
+        match &self.proxy {
+            Some(p) => Ok(p.url_for(uri)),
+            None => Ok(uri.to_string()),
+        }
+    }
+
+    /// `v` key — same episode doosre backend mein chalata hai.
+    pub fn cycle_backend(&mut self) {
+        if self.player.is_none() {
+            return;
+        }
+        let next = self.backend.next();
+        let Some(detail) = self.last_detail.clone() else {
+            return;
+        };
+        if let Some(p) = self.player.as_mut() {
+            p.stop();
+        }
+        self.player = None;
+        self.backend = next;
+        self.notice = Some(format!("Backend: {}", next.label()));
+        if let Err(e) = self.launch_player(detail) {
+            self.error = Some(format!("player start fail: {}", e));
+            self.screen = Screen::Episodes;
+        }
     }
 
     pub fn tick(&mut self) {
@@ -291,6 +392,23 @@ impl App {
         }
     }
 
+    /// Episodes list ka current page — client-side slice.
+    ///
+    /// Server saare episodes ek hi response mein bhejta hai, isliye network
+    /// call sirf ek baar hoti hai aur paging aage client-side hoti hai.
+    fn apply_episode_slice(&mut self) {
+        let start = self.episodes_page as usize * EPISODES_PAGE_SIZE;
+        if start >= self.episodes_all.len() {
+            self.episodes = Vec::new();
+            self.episodes_exhausted = true;
+        } else {
+            let end = (start + EPISODES_PAGE_SIZE).min(self.episodes_all.len());
+            self.episodes = self.episodes_all[start..end].to_vec();
+            self.episodes_exhausted = end >= self.episodes_all.len();
+        }
+        self.ep_sel = self.ep_sel.min(self.episodes.len().saturating_sub(1));
+    }
+
     pub fn load_series(&mut self, page: u32) {
         if self.busy {
             return;
@@ -301,13 +419,20 @@ impl App {
         self.status = "Series load ho rahi hain…".into();
         let client = self.client.clone();
         let tx = self.tx.clone();
-        let page = self.series_page;
+        // Page ke liye cursor (page 0 ke liye `None`).
+        let cursor = self.series_cursors.get(page as usize).cloned().flatten();
         std::thread::spawn(move || {
-            let r = client.get_series(SERIES_PAGE_SIZE as u32, page).map_err(|e| e.to_string());
-            let _ = tx.send(Msg::SeriesLoaded(r));
+            let r = client
+                .get_series_page(SERIES_PAGE_SIZE as u32, cursor.as_deref())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::SeriesLoaded { page, result: r });
         });
     }
 
+    /// Episodes load karta hai.
+    ///
+    /// Pehli baar network call hoti hai (server saare episodes bhejta hai);
+    /// aage ke pages sirf client-side slice hain.
     pub fn load_episodes(&mut self, page: u32) {
         if self.busy {
             return;
@@ -316,14 +441,20 @@ impl App {
             return;
         };
         self.episodes_page = page;
+
+        if !self.episodes_all.is_empty() {
+            self.apply_episode_slice();
+            return;
+        }
+
         self.busy = true;
         self.status = "Episodes load ho rahe hain…".into();
         let client = self.client.clone();
         let tx = self.tx.clone();
-        let (sid, page) = (series.id.clone(), self.episodes_page);
+        let sid = series.id.clone();
         std::thread::spawn(move || {
             let r = client
-                .get_series_episodes(&sid, page, EPISODES_PAGE_SIZE as u32)
+                .get_series_episodes(&sid)
                 .map_err(|e| e.to_string());
             let _ = tx.send(Msg::EpisodesLoaded { series_id: sid, result: r });
         });
@@ -356,11 +487,7 @@ impl App {
     pub fn logout(&mut self) {
         let _ = self.store.clear_token();
         self.client.clear_token();
-        self.series.clear();
-        self.episodes.clear();
-        self.series_auto_loaded = false;
-        self.series_exhausted = false;
-        self.episodes_exhausted = false;
+        self.reset_browse_state();
         self.error = None;
         self.is_guest = true;
         self.has_session = false;
@@ -372,9 +499,7 @@ impl App {
     fn session_expired(&mut self) {
         let _ = self.store.clear_token();
         self.client.clear_token();
-        self.series.clear();
-        self.episodes.clear();
-        self.series_auto_loaded = false;
+        self.reset_browse_state();
         self.player = None;
         self.playing_title.clear();
         self.is_guest = true;
@@ -382,6 +507,22 @@ impl App {
         self.screen = Screen::Series;
         self.notice = Some("Session expire — guest session bana rahe hain…".into());
         self.guest_login();
+    }
+
+    /// Series/episode browse state reset (login/logout/session-expire par).
+    fn reset_browse_state(&mut self) {
+        self.series.clear();
+        self.episodes.clear();
+        self.episodes_all.clear();
+        self.series_cursors = vec![None];
+        self.series_auto_loaded = false;
+        self.series_exhausted = false;
+        self.episodes_exhausted = false;
+        self.series_page = 0;
+        self.episodes_page = 0;
+        self.series_sel = 0;
+        self.ep_sel = 0;
+        self.current_series = None;
     }
 }
 

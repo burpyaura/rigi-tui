@@ -2,14 +2,14 @@ use super::{extract_array, get_bool, get_num, get_str, RigiClient};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Series {
     pub id: String,
     pub title: String,
     pub total_episodes: Option<f64>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Episode {
     pub number: Option<f64>,
     pub title: String,
@@ -17,6 +17,7 @@ pub struct Episode {
     pub free_upto: Option<f64>,
 }
 
+#[derive(Clone, Debug)]
 pub struct EpisodeDetail {
     pub episode: Episode,
     pub cookie_plain: Option<String>,
@@ -41,6 +42,24 @@ const VIDEO_URL_KEYS: &[&str] = &[
     "link",
 ];
 const COOKIE_KEYS: &[&str] = &["cookie"];
+
+/// Cursor (ya koi bhi query value) ko URL-safe karta hai.
+///
+/// Server ka cursor opaque string hai — usme `&`, `=`, `+` aa sakta hai,
+/// jo query string tod dete hain. Isliye percent-encode karte hain.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 
 impl Series {
     pub fn from_value(v: &Value) -> Option<Self> {
@@ -86,9 +105,29 @@ impl Episode {
     }
 }
 
+/// Series page ka response.
+///
+/// Server `limit` ko ignore karta hai aur hamesha 30 items deta hai. Asli
+/// pagination **cursor** se hoti hai — har response mein ek naya `cursor`
+/// milta hai, jo agle page ke liye use hota hai. Aakhri page par `cursor`
+/// `null` hota hai (list khatam).
+#[derive(Clone, Debug)]
+pub struct SeriesPage {
+    pub list: Vec<Series>,
+    pub cursor: Option<String>,
+}
+
 impl RigiClient {
-    pub fn get_series(&self, limit: u32, page: u32) -> Result<Vec<Series>> {
-        let resp = self.get(&format!("/series/all?limit={}&page={}", limit, page), true)?;
+    /// Cursor-based series pagination.
+    ///
+    /// `cursor = None` → pehla page. Aage badhne ke liye returned
+    /// [`SeriesPage::cursor`] ko pass karo.
+    pub fn get_series_page(&self, limit: u32, cursor: Option<&str>) -> Result<SeriesPage> {
+        let mut url = format!("/series/all?limit={}", limit);
+        if let Some(c) = cursor.filter(|c| !c.is_empty()) {
+            url.push_str(&format!("&cursor={}", percent_encode(c)));
+        }
+        let resp = self.get(&url, true)?;
         let arr = extract_array(&resp, &["series", "items", "results", "list"]);
         let list: Vec<Series> = arr.iter().filter_map(Series::from_value).collect();
         if list.is_empty() {
@@ -96,15 +135,17 @@ impl RigiClient {
                 "Series list khali/nahi samjhi — RIGI_TUI_DEBUG=1 se shape dekhein"
             ));
         }
-        Ok(list)
+        Ok(SeriesPage {
+            list,
+            cursor: get_str(&resp, &["cursor"]),
+        })
     }
 
-    pub fn get_series_episodes(&self, series_id: &str, page: u32, limit: u32) -> Result<Vec<Episode>> {
+    /// Saare episodes ek hi call mein milte hain — server `page`/`limit`
+    /// ignore karta hai. Isliye client-side slicing karni padti hai.
+    pub fn get_series_episodes(&self, series_id: &str) -> Result<Vec<Episode>> {
         let resp = self.get(
-            &format!(
-                "/series/episodes?seriesId={}&page={}&limit={}",
-                series_id, page, limit
-            ),
+            &format!("/series/episodes?seriesId={}", series_id),
             true,
         )?;
         let arr = extract_array(&resp, &["episodes", "items", "results", "list", "data"]);

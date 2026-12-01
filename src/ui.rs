@@ -14,7 +14,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
-        Constraint::Length(3),
+        Constraint::Length(4),
     ])
     .split(f.area());
 
@@ -45,9 +45,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Playing => draw_playing(f, app, chunks[1]),
     }
 
-    let footer_line = footer(app);
+    let footer_lines = footer(app);
     f.render_widget(
-        Paragraph::new(footer_line).block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(footer_lines).block(Block::default().borders(Borders::ALL)),
         chunks[2],
     );
 }
@@ -68,25 +68,21 @@ fn status_line(app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-fn footer(app: &App) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(
-        status_line(app).spans.into_iter().map(|s| s.content.to_string()).collect::<String>(),
-        if app.error.is_some() {
-            Style::default().fg(Color::Red)
-        } else {
-            Style::default().fg(Color::Green)
-        },
-    )];
-    if spans.is_empty() {
-        spans = match app.screen {
-            Screen::Phone => vec![Span::raw(" Tab: field switch · Enter: OTP bhejo · Ctrl+C: quit")],
-            Screen::Otp => vec![Span::raw(" Enter: verify · r: resend · Esc: back")],
-            Screen::Series => vec![Span::raw(" ↑↓: move · Enter: episodes · n/b: page · p: phone login · l: guest · q: quit")],
-            Screen::Episodes => vec![Span::raw(" ↑↓: move · Enter: play · r: reload · Esc: back")],
-            Screen::Playing => vec![Span::raw(" mpv chal raha hai — q: wapas")],
-        };
-    }
-    Line::from(spans)
+/// Footer do lines: pehli status/error, doosri key hints.
+/// (Pehle dono mix ho jaati thi aur key-hints kabhi render nahi hoti thi.)
+fn footer(app: &App) -> Vec<Line<'static>> {
+    let status = status_line(app);
+    let hints = match app.screen {
+        Screen::Phone => "Tab: field switch · Enter: OTP bhejo · Esc: back · Ctrl+C: quit",
+        Screen::Otp => "Enter: verify · r: resend · Esc: back",
+        Screen::Series => "↑↓: move · Enter: episodes · n/b: page · r: reload · p: phone login · l: guest · q: quit",
+        Screen::Episodes => "↑↓: move · Enter: play · n/b: page · r: reload · Esc: back",
+        Screen::Playing => "v: switch player · q: wapas",
+    };
+    vec![
+        Line::from(status.spans),
+        Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
+    ]
 }
 
 fn draw_phone(f: &mut Frame, app: &mut App, area: Rect) {
@@ -178,7 +174,6 @@ fn draw_series(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_symbol("> ");
     f.render_stateful_widget(list, area, &mut ls);
 }
-
 fn draw_episodes(f: &mut Frame, app: &mut App, area: Rect) {
     let stitle = app
         .current_series
@@ -226,6 +221,20 @@ fn draw_episodes(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_playing(f: &mut Frame, app: &mut App, area: Rect) {
+    let backend_line = format!("Player: {}", app.backend.label());
+    let external = app.player.as_ref().map(|p| p.is_external()).unwrap_or(false);
+    let hint = if app.backend == crate::player::Backend::Mpv && crate::player::is_android() {
+        "Termux ka mpv build video output ke bina banta hai — sirf audio chalega.\n\
+         `v` dabao aur system player ya mpv-android try karo."
+    } else if app.backend == crate::player::Backend::X11 && crate::player::is_android() {
+        "Termux:X11 + mpv-x chahiye (`pkg install x11-repo`).\n\
+         `v` dabao aur system player try karo."
+    } else if external {
+        "Phone ka player khul chuka hai — wapas aakar `q` dabao.\n\
+         `v` se player badal sakte ho."
+    } else {
+        "Playback chal raha hai. `v` se player badal sakte ho, `q` se wapas."
+    };
     let text = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -234,11 +243,12 @@ fn draw_playing(f: &mut Frame, app: &mut App, area: Rect) {
         )),
         Line::from(""),
         Line::from(Span::raw(app.playing_title.clone())),
-        Line::from(""),
         Line::from(Span::styled(
-            "mpv external window mein chal raha hai. q dabao to wapas.",
-            Style::default().fg(Color::DarkGray),
+            backend_line,
+            Style::default().fg(Color::Cyan),
         )),
+        Line::from(""),
+        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
     ];
     f.render_widget(
         Paragraph::new(text).alignment(Alignment::Center).block(
@@ -246,7 +256,7 @@ fn draw_playing(f: &mut Frame, app: &mut App, area: Rect) {
                 .borders(Borders::ALL)
                 .title("Player"),
         ),
-        centered(area, 64, 10),
+        centered(area, 64, 12),
     );
 }
 

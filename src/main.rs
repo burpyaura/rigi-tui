@@ -1,6 +1,10 @@
-mod app;
 mod api;
+mod app;
+mod cli;
+mod diag;
 mod player;
+mod proxy;
+mod selftest;
 mod store;
 mod ui;
 
@@ -10,12 +14,47 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
+    diag::install_panic_hook();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    let player_override = match cli::parse(&args) {
+        cli::Command::Version => {
+            println!("rigi-tui {}", env!("CARGO_PKG_VERSION"));
+            println!("API: {}", api::API_BASE);
+            return Ok(());
+        }
+        cli::Command::Help => {
+            print_help();
+            return Ok(());
+        }
+        cli::Command::Error(msg) => {
+            eprintln!("{}\n", msg);
+            print_help();
+            return Ok(());
+        }
+        cli::Command::Selftest { json } => {
+            let code = selftest::run(json);
+            std::process::exit(code);
+        }
+        cli::Command::Run { player } => player,
+    };
+
+    // Backend precedence: --player > RIGI_TUI_PLAYER > auto-detect.
+    let backend = player_override
+        .or_else(|| {
+            std::env::var("RIGI_TUI_PLAYER")
+                .ok()
+                .and_then(|v| player::Backend::from_str(&v))
+        })
+        .unwrap_or_else(player::default_backend);
+
     let store = store::Store::new()?;
     let device_id = store.device_id();
     let saved_token = store.load().token.clone();
     let client = api::RigiClient::new(device_id, saved_token);
     let (tx, rx) = mpsc::channel::<Msg>();
     let mut app = App::new(client, store, tx);
+    app.backend = backend;
 
     let mut terminal = ratatui::init();
     if !app.has_session {
@@ -26,7 +65,38 @@ fn main() -> anyhow::Result<()> {
         p.stop();
     }
     ratatui::restore();
+    if let Err(e) = &result {
+        diag::log_error("run_loop", &e.to_string());
+        eprintln!("\nrigi-tui error: {}", e);
+    }
     result
+}
+
+fn print_help() {
+    let lines = [
+        format!("rigi-tui {} — Rigi TV terminal client", env!("CARGO_PKG_VERSION")),
+        String::new(),
+        "USAGE:".into(),
+        "    rigi-tui [OPTIONS]".into(),
+        String::new(),
+        "OPTIONS:".into(),
+        "    --player <BACKEND>   Player backend: system | mpv-android | x11 | mpv".into(),
+        "    --selftest           Network/login check (TUI ke bina) aur exit".into(),
+        "    --json               --selftest ka output JSON mein".into(),
+        "    --version, -V        Version print karo".into(),
+        "    --help, -h           Yeh help".into(),
+        String::new(),
+        "ENV:".into(),
+        "    RIGI_TUI_PLAYER      Default player backend (--player se kamzor)".into(),
+        "    RIGI_TUI_NO_PROXY    1 = cookie proxy mat chalao".into(),
+        "    RIGI_TUI_DEBUG=1     Response shape debug.log mein likho".into(),
+        String::new(),
+        "KEYS (TUI):".into(),
+        "    n / b               Next / previous page".into(),
+        "    v                    Player backend switch (Playing screen)".into(),
+        "    q                    Quit / back".into(),
+    ];
+    println!("{}", lines.join("\n"));
 }
 
 fn run_loop(
@@ -184,13 +254,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                     app.series_sel += 1;
                 }
             }
-            Char('n') => {
+            Char('n') | PageDown => {
                 if !app.series_exhausted {
                     let page = app.series_page + 1;
                     app.load_series(page);
                 }
             }
-            Char('b') => {
+            Char('b') | PageUp => {
                 let page = app.series_page.saturating_sub(1);
                 app.load_series(page);
             }
@@ -208,6 +278,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 if let Some(s) = app.series.get(app.series_sel).cloned() {
                     app.current_series = Some(s);
                     app.episodes.clear();
+                    app.episodes_all.clear();
                     app.episodes_page = 0;
                     app.ep_sel = 0;
                     app.load_episodes(0);
@@ -227,20 +298,26 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 }
             }
             Char('r') | Char('R') => {
+                app.episodes_all.clear();
                 let page = app.episodes_page;
                 app.load_episodes(page);
             }
-            Char('n') => {
+            Char('n') | PageDown => {
                 if !app.episodes_exhausted {
                     let page = app.episodes_page + 1;
                     app.load_episodes(page);
                 }
+            }
+            Char('b') | PageUp => {
+                let page = app.episodes_page.saturating_sub(1);
+                app.load_episodes(page);
             }
             Esc | Char('h') => app.screen = app::Screen::Series,
             Enter => app.open_episode(),
             _ => {}
         },
         app::Screen::Playing => match key.code {
+            Char('v') | Char('V') => app.cycle_backend(),
             Char('q') | Char('Q') | Esc => {
                 if let Some(p) = app.player.as_mut() {
                     p.stop();
